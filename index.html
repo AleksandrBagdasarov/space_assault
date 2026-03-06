@@ -1,0 +1,692 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>SPACE ASSAULT</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap');
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  /* ── Desktop ──────────────────────────────────────────────────────────────── */
+  html.desktop body {
+    background: #050510;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    overflow: hidden;
+  }
+  html.desktop #wrap {
+    position: relative;
+    border: 6px solid #1a1a3e;
+    border-radius: 4px;
+    box-shadow:
+      0 0 0 2px #0a0a20,
+      0 0 40px rgba(0,200,255,0.25),
+      0 0 80px rgba(0,200,255,0.1),
+      inset 0 0 30px rgba(0,0,0,0.8);
+  }
+  html.desktop #controls {
+    margin-top: 14px;
+    font-family: 'Press Start 2P', 'Courier New', monospace;
+    font-size: 9px;
+    color: #334;
+    letter-spacing: 1px;
+    text-align: center;
+    line-height: 2;
+  }
+
+  /* ── Mobile ───────────────────────────────────────────────────────────────── */
+  html.mobile body {
+    background: #000;
+    overflow: hidden;
+    touch-action: none;
+    width: 100%; height: 100%;
+  }
+  html.mobile #wrap {
+    position: fixed;
+    inset: 0;
+  }
+  html.mobile #controls { display: none; }
+
+  /* ── Shared ───────────────────────────────────────────────────────────────── */
+  canvas {
+    display: block;
+    image-rendering: pixelated;
+    touch-action: none;
+  }
+  #scanlines {
+    position: absolute;
+    inset: 0;
+    background: repeating-linear-gradient(
+      0deg, transparent, transparent 3px,
+      rgba(0,0,0,0.16) 3px, rgba(0,0,0,0.16) 4px
+    );
+    pointer-events: none;
+    border-radius: 2px;
+  }
+  #vignette {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(ellipse at center, transparent 58%, rgba(0,0,0,0.65) 100%);
+    pointer-events: none;
+    border-radius: 2px;
+  }
+
+  /* ── Rotate hint (mobile landscape) ─────────────────────────────────────── */
+  #rotate-hint {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: #000;
+    color: #00ff88;
+    font-family: 'Press Start 2P', 'Courier New', monospace;
+    font-size: 13px;
+    text-align: center;
+    justify-content: center;
+    align-items: center;
+    flex-direction: column;
+    gap: 20px;
+    z-index: 99;
+    line-height: 2;
+  }
+  #rotate-hint span { font-size: 40px; }
+  @media (orientation: landscape) and (max-height: 500px) {
+    html.mobile #rotate-hint { display: flex; }
+  }
+</style>
+</head>
+<body>
+
+<div id="wrap">
+  <canvas id="c"></canvas>
+  <div id="scanlines"></div>
+  <div id="vignette"></div>
+</div>
+<div id="controls">ARROWS: MOVE &nbsp;|&nbsp; SPACE: FIRE &nbsp;|&nbsp; ENTER: START / RETRY</div>
+<div id="rotate-hint"><span>&#8635;</span>ROTATE YOUR<br>DEVICE</div>
+
+<script>
+'use strict';
+
+// ─── Device detection ─────────────────────────────────────────────────────────
+const IS_MOBILE = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
+document.documentElement.classList.add(IS_MOBILE ? 'mobile' : 'desktop');
+
+// ─── Canvas & sizing ──────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const FONT   = "'Press Start 2P', 'Courier New', monospace";
+
+let W, H;
+
+function resize() {
+  if (IS_MOBILE) {
+    W = canvas.width  = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+  } else {
+    W = canvas.width  = 840;
+    H = canvas.height = 560;
+  }
+}
+resize();
+if (IS_MOBILE) window.addEventListener('resize', () => { resize(); initStars(); });
+
+// ─── Game constants ───────────────────────────────────────────────────────────
+const S = { TITLE: 0, PLAYING: 1, GAMEOVER: 2 };
+const BASE_SPEED      = 2.2;
+const MAX_ENEMY_SPEED = 8.0;
+const SPEED_TICK_MS   = 9000;
+const SPEED_STEP      = 0.45;
+const MAX_WAVE        = 6;
+const ENEMY_COLORS    = ['#ff0077','#ff6600','#cc00ff','#ff2200','#00cc55','#ffcc00'];
+
+// Player dimensions differ by orientation
+const PW = IS_MOBILE ? 38 : 52;   // width
+const PH = IS_MOBILE ? 56 : 30;   // height
+
+// ─── State ────────────────────────────────────────────────────────────────────
+let state = S.TITLE;
+let hearts, score;
+let hiScore = parseInt(localStorage.getItem('spaceAssault_hiScore') || '0', 10);
+let enemySpeed, enemiesPerWave, spawnInterval, lastSpawnAt, speedTickAt;
+let flashTimer = 0, screenShake = 0;
+
+const player = { x: 0, y: 0, targetX: 0, invincible: 0, shootCD: 0 };
+let bullets = [], enemies = [], particles = [], stars = [];
+
+// ─── Input: keyboard (desktop) ───────────────────────────────────────────────
+const keys = {}, justPressed = {};
+if (!IS_MOBILE) {
+  document.addEventListener('keydown', e => {
+    if (!keys[e.code]) justPressed[e.code] = true;
+    keys[e.code] = true;
+    if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code))
+      e.preventDefault();
+  });
+  document.addEventListener('keyup', e => { keys[e.code] = false; });
+}
+
+// ─── Input: touch (mobile) ────────────────────────────────────────────────────
+let touchActive = false, touchX = 0;
+if (IS_MOBILE) {
+  canvas.addEventListener('touchstart', e => {
+    e.preventDefault();
+    touchActive = true;
+    touchX = e.touches[0].clientX;
+    if (state !== S.PLAYING) startGame();
+  }, { passive: false });
+  canvas.addEventListener('touchmove', e => {
+    e.preventDefault();
+    if (e.touches.length) touchX = e.touches[0].clientX;
+  }, { passive: false });
+  canvas.addEventListener('touchend', e => {
+    e.preventDefault(); touchActive = false;
+  }, { passive: false });
+  canvas.addEventListener('mousedown', e => {
+    touchActive = true; touchX = e.clientX;
+    if (state !== S.PLAYING) startGame();
+  });
+  canvas.addEventListener('mousemove', e => { if (touchActive) touchX = e.clientX; });
+  canvas.addEventListener('mouseup', () => { touchActive = false; });
+}
+
+// ─── Shared helpers ───────────────────────────────────────────────────────────
+function glow(color, blur = 12) { ctx.shadowBlur = blur; ctx.shadowColor = color; }
+function noGlow() { ctx.shadowBlur = 0; }
+function lighten(hex, amt) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgb(${Math.min(255,(n>>16)+amt)},${Math.min(255,((n>>8)&0xff)+amt)},${Math.min(255,(n&0xff)+amt)})`;
+}
+
+function explode(x, y, color, count = 14) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2, sp = Math.random() * 5 + 1;
+    particles.push({ x, y, vx: Math.cos(a)*sp, vy: Math.sin(a)*sp,
+      life: 1, decay: 0.025 + Math.random()*0.03, size: Math.random()*5+2, color });
+  }
+}
+
+// ─── Stars ────────────────────────────────────────────────────────────────────
+function initStars() {
+  stars = [];
+  const count = IS_MOBILE ? 130 : 140;
+  for (let i = 0; i < count; i++) {
+    const layer = Math.random();
+    const s = {
+      x: Math.random() * W, y: Math.random() * H,
+      size: layer < 0.4 ? 1 : layer < 0.75 ? 1.5 : 2.5,
+      alpha: layer * 0.7 + 0.2,
+      twinkle: Math.random() * Math.PI * 2
+    };
+    // Mobile: scroll down. Desktop: scroll left.
+    if (IS_MOBILE) s.vy = layer * 1.6 + 0.3;
+    else           s.vx = -(layer * 1.8 + 0.2);
+    stars.push(s);
+  }
+}
+
+// ─── Game start / reset ───────────────────────────────────────────────────────
+function startGame() {
+  state = S.PLAYING;
+  if (IS_MOBILE) {
+    player.x = player.targetX = W / 2;
+    player.y = H - 90;
+  } else {
+    player.x = 90;
+    player.y = H / 2;
+  }
+  player.invincible = 0;
+  player.shootCD = 0;
+  bullets = []; enemies = []; particles = [];
+  hearts = 3; score = 0;
+  enemySpeed    = BASE_SPEED;
+  enemiesPerWave = 1;
+  spawnInterval  = IS_MOBILE ? 2000 : 2200;
+  lastSpawnAt = speedTickAt = performance.now();
+  flashTimer = 0; screenShake = 0;
+}
+
+// ─── Difficulty ───────────────────────────────────────────────────────────────
+function tickSpeed(now) {
+  if (now - speedTickAt < SPEED_TICK_MS) return;
+  speedTickAt = now;
+  if (enemySpeed < MAX_ENEMY_SPEED) {
+    enemySpeed    = Math.min(enemySpeed + SPEED_STEP, MAX_ENEMY_SPEED);
+    spawnInterval = Math.max(IS_MOBILE ? 850 : 900, spawnInterval - 120);
+  } else if (enemiesPerWave < MAX_WAVE) {
+    enemiesPerWave++;
+    spawnInterval = Math.max(IS_MOBILE ? 650 : 700, spawnInterval - 80);
+  }
+}
+
+function spawnWave(now) {
+  if (now - lastSpawnAt < spawnInterval) return;
+  lastSpawnAt = now;
+  for (let i = 0; i < enemiesPerWave; i++) {
+    const color = ENEMY_COLORS[Math.floor(Math.random() * ENEMY_COLORS.length)];
+    if (IS_MOBILE) {
+      const stagger = i * (1000 / Math.max(enemiesPerWave, 1));
+      enemies.push({
+        x: 50 + Math.random() * (W - 100), y: -50 - stagger,
+        w: 36, h: 36,
+        vy: enemySpeed + Math.random() * 0.8,
+        vx: (Math.random() - 0.5) * 1.6,
+        color, phase: Math.random() * Math.PI * 2, wobble: 0.5 + Math.random() * 0.9
+      });
+    } else {
+      const stagger = i * (1200 / enemiesPerWave);
+      enemies.push({
+        x: W + 40 + stagger, y: 60 + Math.random() * (H - 120),
+        w: 34, h: 34,
+        vx: -(enemySpeed + Math.random() * 0.8),
+        vy: (Math.random() - 0.5) * 1.8,
+        color, phase: Math.random() * Math.PI * 2, wobble: 0.6 + Math.random() * 0.8
+      });
+    }
+  }
+}
+
+// ─── Drawing: rocket ──────────────────────────────────────────────────────────
+function drawRocket(x, y, alpha = 1) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(Math.round(x), Math.round(y));
+  const hw = PW / 2, hh = PH / 2;
+  const fl = 14 + Math.sin(Date.now() * 0.025) * 4;
+
+  if (IS_MOBILE) {
+    // Rocket points UP — flame at bottom
+    const grad = ctx.createLinearGradient(0, hh, 0, hh + fl + 2);
+    grad.addColorStop(0, '#ffee00'); grad.addColorStop(0.5, '#ff6600'); grad.addColorStop(1, 'transparent');
+    ctx.fillStyle = grad; glow('#ff4400', 20);
+    ctx.beginPath(); ctx.moveTo(-8, hh); ctx.lineTo(0, hh + fl + 2); ctx.lineTo(8, hh); ctx.closePath(); ctx.fill(); noGlow();
+
+    glow('#00eeff', 10); ctx.fillStyle = '#0088bb';
+    ctx.fillRect(-hw + 5, -hh + 14, PW - 10, PH - 20);
+
+    ctx.fillStyle = '#00ddff';
+    ctx.beginPath(); ctx.moveTo(-hw + 5, -hh + 14); ctx.lineTo(0, -hh); ctx.lineTo(hw - 5, -hh + 14); ctx.closePath(); ctx.fill();
+
+    ctx.fillStyle = '#0055aa';
+    ctx.beginPath(); ctx.moveTo(-hw + 5, hh * 0.05); ctx.lineTo(-hw + 5, hh * 0.65); ctx.lineTo(-hw - 10, hh * 0.78); ctx.lineTo(-hw - 5, 0); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(hw - 5, hh * 0.05); ctx.lineTo(hw - 5, hh * 0.65); ctx.lineTo(hw + 10, hh * 0.78); ctx.lineTo(hw + 5, 0); ctx.closePath(); ctx.fill();
+
+    glow('#ffff00', 10); ctx.fillStyle = '#ffff88';
+    ctx.fillRect(-5, -hh * 0.35, 10, 14); noGlow();
+  } else {
+    // Rocket points RIGHT — flame at left
+    const grad = ctx.createLinearGradient(-hw - fl, 0, -hw, 0);
+    grad.addColorStop(0, 'transparent'); grad.addColorStop(0.4, '#ff6600'); grad.addColorStop(1, '#ffee00');
+    ctx.fillStyle = grad; glow('#ff4400', 18);
+    ctx.beginPath(); ctx.moveTo(-hw, -7); ctx.lineTo(-hw - fl, 0); ctx.lineTo(-hw, 7); ctx.closePath(); ctx.fill(); noGlow();
+
+    glow('#00eeff', 10); ctx.fillStyle = '#0099cc';
+    ctx.fillRect(-hw, -hh + 4, PW * 0.68, PH - 8);
+
+    ctx.fillStyle = '#00ddff';
+    ctx.beginPath(); ctx.moveTo(-hw + PW * 0.68, -hh + 4); ctx.lineTo(hw, 0); ctx.lineTo(-hw + PW * 0.68, hh - 4); ctx.closePath(); ctx.fill();
+
+    ctx.fillStyle = '#0055aa';
+    ctx.beginPath(); ctx.moveTo(-hw, -hh + 4); ctx.lineTo(-hw + PW * 0.38, -hh + 4); ctx.lineTo(-hw + PW * 0.12, -hh - 6); ctx.lineTo(-hw - 4, -hh - 2); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(-hw, hh - 4); ctx.lineTo(-hw + PW * 0.38, hh - 4); ctx.lineTo(-hw + PW * 0.12, hh + 6); ctx.lineTo(-hw - 4, hh + 2); ctx.closePath(); ctx.fill();
+
+    glow('#ffff00', 8); ctx.fillStyle = '#ffff88';
+    ctx.fillRect(-hw + PW * 0.36, -5, 11, 10); noGlow();
+  }
+  ctx.restore();
+}
+
+// ─── Drawing: enemy ───────────────────────────────────────────────────────────
+function drawEnemy(e) {
+  ctx.save();
+  ctx.translate(Math.round(e.x), Math.round(e.y));
+  const hw = e.w / 2, hh = e.h / 2;
+  glow(e.color, 14); ctx.fillStyle = e.color;
+  ctx.fillRect(-hw, -hh * 0.28, e.w, e.h * 0.56);
+  ctx.fillRect(-hw * 0.28, -hh, e.w * 0.56, e.h);
+  ctx.fillStyle = lighten(e.color, 40);
+  const p = 8;
+  ctx.fillRect(-hw, -hh, p, p); ctx.fillRect(hw - p, -hh, p, p);
+  ctx.fillRect(-hw, hh - p, p, p); ctx.fillRect(hw - p, hh - p, p, p);
+  glow('#fff', 6); ctx.fillStyle = '#fff';
+  ctx.fillRect(-5, -5, 10, 10); noGlow();
+  ctx.restore();
+}
+
+// ─── Drawing: HUD elements ────────────────────────────────────────────────────
+function drawHeart(x, y, filled, scale = 1) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(scale, scale);
+  ctx.beginPath();
+  ctx.moveTo(0, 4); ctx.bezierCurveTo(-10, -4, -16, 2, -10, 9);
+  ctx.lineTo(0, 18); ctx.lineTo(10, 9); ctx.bezierCurveTo(16, 2, 10, -4, 0, 4);
+  ctx.closePath();
+  if (filled) { glow('#ff2255', 12); ctx.fillStyle = '#ff2255'; }
+  else         { noGlow();           ctx.fillStyle = '#2a0a12'; }
+  ctx.fill(); noGlow(); ctx.restore();
+}
+
+function drawSpeedBar() {
+  const bw = IS_MOBILE ? Math.min(W * 0.4, 160) : 110;
+  const bx = W - bw - 14;
+  const by = IS_MOBILE ? H - 28 : H - 20;
+  const bh = 10;
+  const pct = Math.min((enemySpeed - BASE_SPEED) / (MAX_ENEMY_SPEED - BASE_SPEED), 1);
+
+  ctx.fillStyle = '#0d0d1a';
+  ctx.fillRect(bx - 1, by - 1, bw + 2, bh + 2);
+  ctx.fillStyle = pct >= 1 ? '#ff0044' : `hsl(${120 - pct * 120},100%,55%)`;
+  if (pct >= 1) glow('#ff0044', 10);
+  ctx.fillRect(bx, by, bw * pct, bh); noGlow();
+
+  ctx.fillStyle = '#334';
+  ctx.font = `${IS_MOBILE ? 7 : 8}px ${FONT}`;
+  ctx.fillText('SPEED', bx, by - 4);
+
+  if (pct >= 1) {
+    glow('#ff0044', 8); ctx.fillStyle = '#ff0044';
+    ctx.font = `${IS_MOBILE ? 7 : 8}px ${FONT}`;
+    ctx.fillText(`MAX! x${enemiesPerWave}`, bx + 2, by - (IS_MOBILE ? 14 : 14));
+    noGlow();
+  }
+}
+
+function drawHUD() {
+  const fs = IS_MOBILE ? Math.max(9, Math.min(13, W / 35)) : 12;
+
+  glow('#00ff88', 8); ctx.fillStyle = '#00ff88';
+  ctx.font = `${fs}px ${FONT}`; ctx.textAlign = 'left';
+  ctx.fillText(`SCORE  ${score}`, 14, 30); noGlow();
+
+  ctx.fillStyle = '#ffff00';
+  ctx.font = `${IS_MOBILE ? Math.round(fs * 0.8) : 10}px ${FONT}`;
+  ctx.textAlign = 'center';
+  ctx.fillText(`HI  ${Math.max(hiScore, score)}`, W / 2, 28);
+
+  const hs = IS_MOBILE ? Math.max(0.7, Math.min(1.0, W / 420)) : 0.9;
+  const hgap = IS_MOBILE ? 28 * hs : 30;
+  for (let i = 0; i < 3; i++) drawHeart(W - 20 - i * hgap, 10, i < hearts, hs);
+
+  drawSpeedBar();
+  ctx.textAlign = 'left';
+}
+
+// ─── Drawing: screens ─────────────────────────────────────────────────────────
+function drawTitle(t) {
+  ctx.textAlign = 'center';
+
+  ctx.fillStyle = '#223355';
+  ctx.font = `${IS_MOBILE ? Math.max(8, W / 50) : 12}px ${FONT}`;
+  ctx.fillText('* GALACTIC ASSAULT *', W / 2, IS_MOBILE ? H * 0.22 : H / 2 - 130);
+
+  const pulse = 0.6 + 0.4 * Math.sin(t * 0.002);
+  const fs    = IS_MOBILE ? Math.max(28, Math.min(52, W / 8)) : 58;
+  const cy    = IS_MOBILE ? H * 0.38 : H / 2 - 60;
+  ctx.shadowBlur = 30 * pulse; ctx.shadowColor = '#00ffcc';
+  ctx.fillStyle  = `hsl(${160 + 20 * Math.sin(t * 0.001)},100%,${55 + 15 * pulse}%)`;
+  ctx.font = `bold ${fs}px ${FONT}`;
+  ctx.fillText('SPACE', W / 2, cy);
+  ctx.fillText('ASSAULT', W / 2, cy + fs * 1.3);
+  noGlow();
+
+  ctx.fillStyle = '#445577';
+  ctx.font = `${IS_MOBILE ? Math.max(7, W / 60) : 9}px ${FONT}`;
+  const hintY = IS_MOBILE ? H * 0.60 : H / 2 + 70;
+  if (IS_MOBILE) {
+    ctx.fillText('SLIDE TO MOVE', W / 2, hintY);
+    ctx.fillText('AUTO-FIRE ON', W / 2, hintY + 24);
+  } else {
+    ctx.fillText('ARROWS  MOVE       SPACE  FIRE', W / 2, hintY);
+  }
+
+  if (Math.floor(t / 500) % 2 === 0) {
+    glow('#fff', 8); ctx.fillStyle = '#fff';
+    ctx.font = `${IS_MOBILE ? Math.max(9, W / 45) : 13}px ${FONT}`;
+    ctx.fillText(IS_MOBILE ? 'TAP TO START' : 'PRESS  ENTER  TO  START',
+      W / 2, IS_MOBILE ? H * 0.75 : H / 2 + 115);
+    noGlow();
+  }
+
+  if (hiScore > 0) {
+    ctx.fillStyle = '#ffcc00';
+    ctx.font = `${IS_MOBILE ? Math.max(8, W / 52) : 10}px ${FONT}`;
+    ctx.fillText(`HI-SCORE  ${hiScore}`, W / 2, IS_MOBILE ? H * 0.84 : H / 2 + 150);
+  }
+  ctx.textAlign = 'left';
+}
+
+function drawGameOver() {
+  ctx.textAlign = 'center';
+  const fs = IS_MOBILE ? Math.max(26, Math.min(48, W / 9)) : 52;
+  const cy = IS_MOBILE ? H * 0.36 : H / 2 - 60;
+
+  glow('#ff0033', 30); ctx.fillStyle = '#ff0033';
+  ctx.font = `bold ${fs}px ${FONT}`;
+  if (IS_MOBILE) {
+    ctx.fillText('GAME', W / 2, cy);
+    ctx.fillText('OVER', W / 2, cy + fs * 1.3);
+  } else {
+    ctx.fillText('GAME  OVER', W / 2, cy);
+  }
+  noGlow();
+
+  ctx.fillStyle = '#ffff00';
+  ctx.font = `${IS_MOBILE ? Math.max(10, W / 38) : 14}px ${FONT}`;
+  ctx.fillText(`SCORE   ${score}`, W / 2, IS_MOBILE ? H * 0.60 : H / 2);
+
+  ctx.fillStyle = '#aaaacc';
+  ctx.font = `${IS_MOBILE ? Math.max(8, W / 48) : 11}px ${FONT}`;
+  ctx.fillText(`HI-SCORE   ${hiScore}`, W / 2, IS_MOBILE ? H * 0.60 + 36 : H / 2 + 36);
+
+  if (Math.floor(Date.now() / 500) % 2 === 0) {
+    glow('#fff', 8); ctx.fillStyle = '#fff';
+    ctx.font = `${IS_MOBILE ? Math.max(9, W / 45) : 12}px ${FONT}`;
+    ctx.fillText(IS_MOBILE ? 'TAP TO RETRY' : 'PRESS  ENTER  TO  RETRY',
+      W / 2, IS_MOBILE ? H * 0.78 : H / 2 + 90);
+    noGlow();
+  }
+  ctx.textAlign = 'left';
+}
+
+// ─── Main loop ────────────────────────────────────────────────────────────────
+let lastTime = 0;
+
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dt = Math.min((now - lastTime) / 16.667, 3);
+  lastTime = now;
+
+  // Background
+  ctx.fillStyle = '#000008';
+  ctx.fillRect(0, 0, W, H);
+
+  // Stars
+  for (const s of stars) {
+    if (IS_MOBILE) {
+      s.y += s.vy * dt;
+      if (s.y > H + 2) { s.y = -2; s.x = Math.random() * W; }
+    } else {
+      s.x += s.vx * dt;
+      if (s.x < 0) { s.x = W + 2; s.y = Math.random() * H; }
+    }
+    s.twinkle += 0.04 * dt;
+    ctx.globalAlpha = s.alpha * (0.7 + 0.3 * Math.sin(s.twinkle));
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(s.x, s.y, s.size, s.size);
+  }
+  ctx.globalAlpha = 1;
+
+  // Non-playing screens
+  if (state === S.TITLE) {
+    drawTitle(now);
+    if (!IS_MOBILE && justPressed['Enter']) startGame();
+    for (const k in justPressed) delete justPressed[k];
+    return;
+  }
+  if (state === S.GAMEOVER) {
+    drawGameOver();
+    if (!IS_MOBILE && justPressed['Enter']) startGame();
+    for (const k in justPressed) delete justPressed[k];
+    return;
+  }
+  for (const k in justPressed) delete justPressed[k];
+
+  // ── Playing ────────────────────────────────────────────────────────────────
+
+  tickSpeed(now);
+  spawnWave(now);
+
+  // Player movement
+  if (IS_MOBILE) {
+    if (touchActive) player.targetX = touchX;
+    player.x += (player.targetX - player.x) * 0.18 * dt;
+    player.x = Math.max(PW / 2 + 4, Math.min(W - PW / 2 - 4, player.x));
+  } else {
+    const spd = 5;
+    if (keys['ArrowUp'])    player.y -= spd * dt;
+    if (keys['ArrowDown'])  player.y += spd * dt;
+    if (keys['ArrowLeft'])  player.x -= spd * dt;
+    if (keys['ArrowRight']) player.x += spd * dt;
+    player.x = Math.max(PW / 2 + 2, Math.min(W - PW / 2 - 2, player.x));
+    player.y = Math.max(PH / 2 + 4, Math.min(H - PH / 2 - 4, player.y));
+  }
+
+  // Shooting
+  player.shootCD -= dt;
+  if (IS_MOBILE) {
+    // Auto-fire upward
+    if (player.shootCD <= 0) {
+      bullets.push({ x: player.x, y: player.y - PH / 2, vx: 0, vy: -14, w: 5, h: 18 });
+      player.shootCD = 10;
+    }
+  } else {
+    // Manual fire rightward
+    if (keys['Space'] && player.shootCD <= 0) {
+      bullets.push({ x: player.x + PW / 2, y: player.y, vx: 14, vy: 0, w: 18, h: 4 });
+      player.shootCD = 9;
+    }
+  }
+
+  // Update bullets
+  for (const b of bullets) { b.x += b.vx * dt; b.y += b.vy * dt; }
+  bullets = IS_MOBILE
+    ? bullets.filter(b => b.y > -30)
+    : bullets.filter(b => b.x < W + 30);
+
+  // Update enemies
+  for (const e of enemies) {
+    e.phase += 0.04 * dt;
+    if (IS_MOBILE) {
+      e.y += e.vy * dt;
+      e.x += Math.sin(e.phase) * e.wobble * dt;
+      e.x = Math.max(e.w / 2 + 4, Math.min(W - e.w / 2 - 4, e.x));
+    } else {
+      e.x += e.vx * dt;
+      e.y += Math.sin(e.phase) * e.wobble * dt;
+      e.y = Math.max(e.h / 2 + 4, Math.min(H - e.h / 2 - 4, e.y));
+    }
+  }
+  enemies = IS_MOBILE
+    ? enemies.filter(e => e.y < H + 60)
+    : enemies.filter(e => e.x > -60);
+
+  // Bullet ↔ enemy collisions
+  const deadB = new Set(), deadE = new Set();
+  for (let bi = 0; bi < bullets.length; bi++) {
+    const b = bullets[bi];
+    for (let ei = 0; ei < enemies.length; ei++) {
+      if (deadE.has(ei)) continue;
+      const e = enemies[ei];
+      if (b.x + b.w / 2 > e.x - e.w / 2 &&
+          b.x - b.w / 2 < e.x + e.w / 2 &&
+          b.y + b.h / 2 > e.y - e.h / 2 &&
+          b.y - b.h / 2 < e.y + e.h / 2) {
+        deadB.add(bi); deadE.add(ei);
+        explode(e.x, e.y, e.color, 16);
+        score += 100;
+      }
+    }
+  }
+  bullets = bullets.filter((_, i) => !deadB.has(i));
+  enemies = enemies.filter((_, i) => !deadE.has(i));
+
+  // Player ↔ enemy collisions
+  if (player.invincible <= 0) {
+    for (let ei = enemies.length - 1; ei >= 0; ei--) {
+      const e = enemies[ei];
+      if (Math.abs(player.x - e.x) < (PW / 2 + e.w / 2) * 0.62 &&
+          Math.abs(player.y - e.y) < (PH / 2 + e.h / 2) * 0.62) {
+        hearts--;
+        player.invincible = 130;
+        flashTimer = 22; screenShake = 10;
+        explode(player.x, player.y, '#ff4400', 20);
+        explode(e.x, e.y, e.color, 12);
+        enemies.splice(ei, 1);
+        if (hearts <= 0) {
+          if (score > hiScore) {
+            hiScore = score;
+            localStorage.setItem('spaceAssault_hiScore', hiScore);
+          }
+          state = S.GAMEOVER;
+        }
+        break;
+      }
+    }
+  }
+  if (player.invincible > 0) player.invincible -= dt;
+
+  // Screen shake
+  if (screenShake > 0) {
+    ctx.save();
+    ctx.translate((Math.random() - 0.5) * screenShake * 2, (Math.random() - 0.5) * screenShake * 2);
+    screenShake = Math.max(0, screenShake - 1.5 * dt);
+  }
+
+  // Draw bullets
+  glow('#ffff00', 10); ctx.fillStyle = '#ffee55';
+  for (const b of bullets) ctx.fillRect(b.x - b.w / 2, b.y - b.h / 2, b.w, b.h);
+  noGlow();
+
+  // Draw enemies
+  for (const e of enemies) drawEnemy(e);
+
+  // Draw player (blink when invincible)
+  if (!(player.invincible > 0 && Math.floor(player.invincible / 7) % 2 === 0))
+    drawRocket(player.x, player.y);
+
+  // Draw particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vx *= 0.94; p.vy *= 0.94;
+    p.life -= p.decay * dt;
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    ctx.globalAlpha = p.life; ctx.fillStyle = p.color;
+    const s = p.size * p.life;
+    ctx.fillRect(p.x - s / 2, p.y - s / 2, s, s);
+  }
+  ctx.globalAlpha = 1;
+
+  // Restore shake
+  if (screenShake <= 0) { try { ctx.restore(); } catch (_) {} }
+  else ctx.restore();
+
+  // Flash on damage
+  if (flashTimer > 0) {
+    ctx.fillStyle = `rgba(255,0,0,${(flashTimer / 22) * 0.35})`;
+    ctx.fillRect(0, 0, W, H);
+    flashTimer -= dt;
+  }
+
+  drawHUD();
+}
+
+// ─── Boot ─────────────────────────────────────────────────────────────────────
+initStars();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
