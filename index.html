@@ -242,7 +242,7 @@ function startGame() {
   player.invincible = 0;
   player.shootCD = 0;
   bullets = []; enemies = []; particles = [];
-  hearts = 3; score = 0;
+  hearts = 5; score = 0;
   enemySpeed    = BASE_SPEED;
   enemiesPerWave = 1;
   spawnInterval  = IS_MOBILE ? 2000 : 2200;
@@ -408,7 +408,7 @@ function drawHUD() {
 
   const hs = IS_MOBILE ? Math.max(0.7, Math.min(1.0, W / 420)) : 0.9;
   const hgap = IS_MOBILE ? 28 * hs : 30;
-  for (let i = 0; i < 3; i++) drawHeart(W - 20 - i * hgap, 10, i < hearts, hs);
+  for (let i = 0; i < 5; i++) drawHeart(W - 20 - i * hgap, 10, i < hearts, hs);
 
   drawSpeedBar();
   ctx.textAlign = 'left';
@@ -589,6 +589,25 @@ function loop(now) {
       e.y = Math.max(e.h / 2 + 4, Math.min(H - e.h / 2 - 4, e.y));
     }
   }
+  
+  // Check for escaped enemies (lose heart)
+  const escapedEnemies = IS_MOBILE
+    ? enemies.filter(e => e.y >= H + 60)
+    : enemies.filter(e => e.x <= -60);
+  
+  if (escapedEnemies.length > 0 && player.invincible <= 0) {
+    hearts -= escapedEnemies.length;
+    flashTimer = 15; screenShake = 6;
+    if (hearts <= 0) {
+      if (score > hiScore) {
+        hiScore = score;
+        localStorage.setItem('spaceAssault_hiScore', hiScore);
+      }
+      state = S.GAMEOVER;
+    }
+  }
+  
+  // Remove escaped enemies
   enemies = IS_MOBILE
     ? enemies.filter(e => e.y < H + 60)
     : enemies.filter(e => e.x > -60);
